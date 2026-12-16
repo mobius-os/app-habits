@@ -182,3 +182,21 @@ test('timerTargetReachedMs: only true once elapsed reaches a positive target', (
   assert.equal(timerTargetReachedMs({ ...timerHabit, targetValue: 0 }, 999_999), false);
   assert.equal(timerTargetReachedMs({ ...timerHabit, targetValue: undefined }, 999_999), false);
 });
+
+test('a zero minimum needs a logged day, never a division by zero in the score', () => {
+  const habit = { ...numAtLeast, targetValue: 0 };
+  assert.equal(dayCompletion(habit, {}, TODAY), 0);
+  assert.equal(dayCompletion(habit, { [TODAY]: 0 }, TODAY), 1);
+  assert.equal(dayCompletion(habit, { [TODAY]: VALUE.SKIP }, TODAY), null);
+  const scores = computeScores(habit, { [TODAY]: 1000 }, d(TODAY, -2), TODAY);
+  assert.ok(scores.every(({ score }) => score >= 0 && score <= 1));
+  assert.ok(scores.at(-1).score > 0);
+});
+
+test('a backwards clock cannot undo elapsed time or postpone a reached target', () => {
+  const timer = { date: TODAY, elapsedMs: 60000, runningSince: 5000 };
+  const elapsed = timerLiveElapsedMs(timer, TODAY, 4000);
+  assert.equal(elapsed, 60000);
+  assert.equal(timerTargetReachedMs({ targetValue: 1 }, elapsed), true);
+  assert.equal(timerLiveElapsedMs({ ...timer, runningSince: 0 }, TODAY, 500), 60500);
+});
