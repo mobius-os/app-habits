@@ -26,14 +26,21 @@ function intentId() {
     : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 
+const isDayLog = (raw) => !!raw && typeof raw === 'object' && !Array.isArray(raw);
+
 function publicDayLog(raw) {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  if (!isDayLog(raw)) return {};
   const { [DAY_META]: _meta, ...values } = raw;
   return values;
 }
 
+// Returns `raw` itself when the intent changes nothing, so callers skip the
+// write. A delete only applies to a day log that still holds the habit: a body
+// replaced since it was listed (an array, another document) is left untouched.
 function applyDayIntent(raw, intent) {
-  const next = raw && typeof raw === 'object' && !Array.isArray(raw) ? { ...raw } : {};
+  if (intent.operation === 'delete'
+      && !(isDayLog(raw) && Object.prototype.hasOwnProperty.call(raw, intent.habitId))) return raw;
+  const next = isDayLog(raw) ? { ...raw } : {};
   const previousMeta = next[DAY_META] && typeof next[DAY_META] === 'object' ? next[DAY_META] : {};
   const applied = Array.isArray(previousMeta.applied) ? previousMeta.applied : [];
   if (intent.operation === 'adjust' && applied.includes(intent.id)) return next;
@@ -92,6 +99,10 @@ function ensureDayConflictRecovery() {
         return true;
       }
       const merged = remaining.reduce(applyDayIntent, raw);
+      if (merged === raw) {
+        for (const intent of intents) recoveredIntents.add(intent.id);
+        return true;
+      }
       try {
         const result = await storage.durableWrite(conflict.path, merged, {
           kind: 'json',
@@ -207,7 +218,9 @@ async function writeDayIntent(dateStr, intent) {
   if (window.mobius?.runtimeFeatures?.authoritativeVersionedReads === true
       && storage.getWithVersion && storage.durableWrite && storage.onConflict) {
     const current = await storage.getWithVersion(path, 'json');
-    const next = applyDayIntent(current?.value || {}, intent);
+    const raw = current?.value ?? {};
+    const next = applyDayIntent(raw, intent);
+    if (next === raw) return publicDayLog(raw);
     await storage.durableWrite(path, next, {
       kind: 'json',
       ...(current?.version ? { ifMatch: current.version } : { ifNoneMatch: true }),
@@ -215,30 +228,31 @@ async function writeDayIntent(dateStr, intent) {
     });
     return publicDayLog(next);
   }
-  const current = (await storage.get(path)) || {};
+  const current = (await storage.get(path)) ?? {};
   const next = applyDayIntent(current, intent);
+  if (next === current) return publicDayLog(current);
   await storage.set(path, next);
   return publicDayLog(next);
 }
 
 // Scrub a habit's id from every day-log when the habit is deleted, so its
 // history doesn't linger as orphaned entries (the delete confirm promises this).
-// Best-effort and serialized through the same per-path queue.
+// Best-effort and serialized through the same per-path queue. Rejects unless
+// every day was checked, so the caller never reports a partial cleanup as done.
 export async function purgeHabit(habitId) {
   const all = await loadAllLogs();
-  if (all !== null) {
-    const dates = Object.keys(entriesForHabit(all, habitId));
-    let failure;
-    for (let i = 0; i < dates.length; i += LOG_BATCH_SIZE) {
-      // Keep best-effort cleanup across the entire history even if one
-      // write fails, but never start every day's write at once.
-      const results = await Promise.allSettled(
-        dates.slice(i, i + LOG_BATCH_SIZE).map(date => setEntry(date, habitId, null)),
-      );
-      failure ??= results.find(result => result.status === 'rejected');
-    }
-    if (failure) throw failure.reason;
+  if (all === null) throw new Error('Habit history is not fully available');
+  const dates = Object.keys(entriesForHabit(all, habitId));
+  let failure;
+  for (let i = 0; i < dates.length; i += LOG_BATCH_SIZE) {
+    // Keep best-effort cleanup across the entire history even if one
+    // write fails, but never start every day's write at once.
+    const results = await Promise.allSettled(
+      dates.slice(i, i + LOG_BATCH_SIZE).map(date => setEntry(date, habitId, null)),
+    );
+    failure ??= results.find(result => result.status === 'rejected');
   }
+  if (failure) throw failure.reason;
   await clearTimerState(habitId);
 }
 
@@ -350,11 +364,13 @@ export async function loadAllLogs() {
   for (let i = 0; i < files.length; i += LOG_BATCH_SIZE) {
     await Promise.all(files.slice(i, i + LOG_BATCH_SIZE).map(async (entry) => {
       const raw = await storage.get(entry.path);
-      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      // An unread body leaves history unknown. A body that was read but is not
+      // a day log is skipped: it holds no check-ins and must not hide the rest.
+      if (raw == null) {
         bodiesComplete = false;
         return;
       }
-      out[entry.name.replace(/\.json$/, '')] = publicDayLog(raw);
+      if (isDayLog(raw)) out[entry.name.replace(/\.json$/, '')] = publicDayLog(raw);
     }));
   }
   return bodiesComplete ? out : null;
