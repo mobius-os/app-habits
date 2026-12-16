@@ -4,7 +4,7 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 
-import { adjustEntry, getDayLog, loadAllLogs, loadHabits, saveHabits, setEntry } from './storage.js';
+import { adjustEntry, getDayLog, loadAllLogs, loadHabits, purgeHabit, saveHabits, setEntry } from './storage.js';
 
 test('offline manifest is backed by the Mobius storage runtime', async () => {
   const manifest = JSON.parse(readFileSync(new URL('./mobius.json', import.meta.url), 'utf8'));
@@ -678,3 +678,57 @@ for (const action of ['history', 'purge']) {
     }
   });
 }
+
+test('purge limits concurrent day updates and does not rewrite other JSON documents', async (t) => {
+  const previous = globalThis.window;
+  t.after(() => { globalThis.window = previous; });
+  const names = Array.from({ length: 28 }, (_, i) => `2028-02-${String(i + 1).padStart(2, '0')}.json`);
+  const writes = [];
+  let active = 0;
+  let peak = 0;
+  globalThis.window = { mobius: { storage: {
+    list: async () => [...names, 'backup.json', '2028-02-31.json'].map(name => ({
+      name, path: `logs/${name}`, type: 'file',
+    })),
+    get: async path => path === 'timers.json' ? {} : { walk: 1, read: 2 },
+    set: async (path, body) => {
+      peak = Math.max(peak, ++active);
+      await new Promise(resolve => setImmediate(resolve));
+      writes.push(path);
+      assert.deepEqual(body, { read: 2 });
+      active--;
+    },
+  } } };
+  const logs = await loadAllLogs();
+  await purgeHabit('walk');
+  assert.ok(peak <= 8, `peak concurrent day writes: ${peak}`);
+  assert.deepEqual(Object.keys(logs).sort(), names.map(name => name.slice(0, -5)));
+  assert.deepEqual(writes.sort(), names.map(name => `logs/${name}`));
+});
+
+test('a malformed day is not an authoritative empty log', async (t) => {
+  const previous = globalThis.window;
+  t.after(() => { globalThis.window = previous; });
+  globalThis.window = { mobius: { storage: {
+    list: async () => [{ name: '2028-02-29.json', path: 'logs/2028-02-29.json', type: 'file' }],
+    get: async () => [],
+  } } };
+  assert.equal(await loadAllLogs(), null);
+});
+
+test('purge still attempts later batches after a refused day and reports the failure', async t => {
+  const previous = globalThis.window;
+  t.after(() => { globalThis.window = previous; });
+  const names = Array.from({ length: 10 }, (_, i) => `2028-02-${i + 10}.json`);
+  const writes = [];
+  globalThis.window = { mobius: { storage: {
+    list: async () => names.map(name => ({ name, path: `logs/${name}`, type: 'file' })),
+    get: async () => ({ walk: 1 }),
+    set: async path => {
+      writes.push(path);
+      if (path.endsWith(names[0])) throw new Error('refused day');
+    },
+  } } };
+  await assert.rejects(purgeHabit('walk'), /refused day/);
+  assert.deepEqual(writes.sort(), names.map(name => `logs/${name}`));
+});

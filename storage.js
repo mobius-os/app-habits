@@ -227,12 +227,17 @@ async function writeDayIntent(dateStr, intent) {
 export async function purgeHabit(habitId) {
   const all = await loadAllLogs();
   if (all !== null) {
-    await Promise.all(
-      Object.entries(all).map(([dateStr, log]) => {
-        if (!Object.prototype.hasOwnProperty.call(log, habitId)) return null;
-        return setEntry(dateStr, habitId, null);
-      }),
-    );
+    const dates = Object.keys(entriesForHabit(all, habitId));
+    let failure;
+    for (let i = 0; i < dates.length; i += LOG_BATCH_SIZE) {
+      // Keep best-effort cleanup across the entire history even if one
+      // write fails, but never start every day's write at once.
+      const results = await Promise.allSettled(
+        dates.slice(i, i + LOG_BATCH_SIZE).map(date => setEntry(date, habitId, null)),
+      );
+      failure ??= results.find(result => result.status === 'rejected');
+    }
+    if (failure) throw failure.reason;
   }
   await clearTimerState(habitId);
 }
@@ -321,7 +326,7 @@ export function clearTimerState(habitId) {
 // Read each day through the runtime after enumeration, in bounded batches.
 // Inline listing bodies can predate a write completed during the listing,
 // even when the runtime has already protected/reconciled its current mirror.
-const LOG_READ_BATCH_SIZE = 8;
+const LOG_BATCH_SIZE = 8;
 
 // Enumerate every day-log and read it into { 'YYYY-MM-DD': { habitId: value } }.
 export async function loadAllLogs() {
@@ -334,14 +339,18 @@ export async function loadAllLogs() {
   // analytics/purge input. Keep the previous in-memory view until a complete
   // server or last-known snapshot is available.
   if (!listing || listing.complete !== true) return null;
-  const files = (listing.entries || [])
-    .filter((e) => e.type === 'file' && e.name.endsWith('.json'));
+  const files = (listing.entries || []).filter(({ type, name }) => {
+    if (type !== 'file' || !/^\d{4}-\d{2}-\d{2}\.json$/.test(name)) return false;
+    const day = name.slice(0, -5);
+    const date = new Date(day);
+    return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === day;
+  });
   const out = {};
   let bodiesComplete = true;
-  for (let i = 0; i < files.length; i += LOG_READ_BATCH_SIZE) {
-    await Promise.all(files.slice(i, i + LOG_READ_BATCH_SIZE).map(async (entry) => {
+  for (let i = 0; i < files.length; i += LOG_BATCH_SIZE) {
+    await Promise.all(files.slice(i, i + LOG_BATCH_SIZE).map(async (entry) => {
       const raw = await storage.get(entry.path);
-      if (!raw || typeof raw !== 'object') {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
         bodiesComplete = false;
         return;
       }
