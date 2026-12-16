@@ -210,6 +210,10 @@ function numericalCompletion(habit, entriesByDate, dateStr) {
     return clamp(1 - (amount - target) / target, 0, 1);
   }
 
+  // A zero minimum is manual: a logged success counts, but an empty
+  // window must not divide zero by zero and poison every later score.
+  if (target <= 0) return isSuccess(habit, valueAt(entriesByDate, dateStr)) ? 1 : 0;
+
   // AT_LEAST: rolling window sum over freqDen days, divided by target. UNKNOWN
   // and SKIP are not measurements and are excluded from the sum.
   let sum = 0;
@@ -337,7 +341,7 @@ export function bestStreaks(habit, entriesByDate, n) {
 export function timerLiveElapsedMs(rec, todayStr, nowMs) {
   if (!rec || rec.date !== todayStr) return 0;
   const base = rec.elapsedMs || 0;
-  return rec.runningSince ? base + (nowMs - rec.runningSince) : base;
+  return base + (rec.runningSince == null ? 0 : Math.max(0, nowMs - rec.runningSince));
 }
 
 // Whether a timer habit's elapsed time has reached its target (targetValue is
