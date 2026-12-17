@@ -4,7 +4,7 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 
-import { adjustEntry, getDayLog, loadAllLogs, loadHabits, saveHabits, setEntry } from './storage.js';
+import { adjustEntry, getDayLog, loadAllLogs, loadHabits, purgeHabit, saveHabits, setEntry } from './storage.js';
 
 test('offline manifest is backed by the Mobius storage runtime', async () => {
   const manifest = JSON.parse(readFileSync(new URL('./mobius.json', import.meta.url), 'utf8'));
@@ -705,3 +705,168 @@ for (const action of ['history', 'purge']) {
     }
   });
 }
+
+test('purge limits concurrent day updates and does not rewrite other JSON documents', async (t) => {
+  const previous = globalThis.window;
+  t.after(() => { globalThis.window = previous; });
+  const names = Array.from({ length: 28 }, (_, i) => `2028-02-${String(i + 1).padStart(2, '0')}.json`);
+  const writes = [];
+  let active = 0;
+  let peak = 0;
+  globalThis.window = { mobius: { storage: {
+    list: async () => [...names, 'backup.json', '2028-02-31.json'].map(name => ({
+      name, path: `logs/${name}`, type: 'file',
+    })),
+    get: async path => path === 'timers.json' ? {} : { walk: 1, read: 2 },
+    set: async (path, body) => {
+      peak = Math.max(peak, ++active);
+      await new Promise(resolve => setImmediate(resolve));
+      writes.push(path);
+      assert.deepEqual(body, { read: 2 });
+      active--;
+    },
+  } } };
+  const logs = await loadAllLogs();
+  await purgeHabit('walk');
+  assert.ok(peak <= 8, `peak concurrent day writes: ${peak}`);
+  assert.deepEqual(Object.keys(logs).sort(), names.map(name => name.slice(0, -5)));
+  assert.deepEqual(writes.sort(), names.map(name => `logs/${name}`));
+});
+
+test('a non-day body neither hides valid history nor blocks purging it', async (t) => {
+  const previous = globalThis.window;
+  t.after(() => { globalThis.window = previous; });
+  const days = new Map([
+    ['logs/2028-02-28.json', { walk: 1, read: 2 }],
+    ['logs/2028-02-29.json', ['not', 'a', 'day']],
+  ]);
+  const writes = [];
+  globalThis.window = { mobius: { storage: {
+    list: async () => [...days.keys()].map(path => ({ name: path.slice(5), path, type: 'file' })),
+    get: async path => structuredClone(days.get(path) ?? null),
+    set: async (path, body) => { writes.push(path); days.set(path, body); },
+  } } };
+  assert.deepEqual(await loadAllLogs(), { '2028-02-28': { walk: 1, read: 2 } });
+  await purgeHabit('walk');
+  assert.deepEqual(writes, ['logs/2028-02-28.json']);
+  assert.deepEqual(days.get('logs/2028-02-28.json'), { read: 2 });
+  assert.deepEqual(days.get('logs/2028-02-29.json'), ['not', 'a', 'day']);
+});
+
+test('purge reports failure instead of success when history is not fully available', async (t) => {
+  const previous = globalThis.window;
+  t.after(() => { globalThis.window = previous; });
+  const writes = [];
+  globalThis.window = { mobius: { online: true, storage: {
+    listWithStatus: async () => ({ complete: false, entries: [] }),
+    get: async () => ({ walk: { date: '2028-02-28', elapsedMs: 1, runningSince: null } }),
+    set: async path => { writes.push(path); },
+  } } };
+  await assert.rejects(purgeHabit('walk'), /not fully available/);
+  assert.deepEqual(writes, []);
+});
+
+// Nine days, so the last one waits for a second batch. While the first eight
+// writes hold their reads, the ninth file is replaced with a non-day document.
+let replacedDayModule = 0;
+for (const versioned of [false, true]) {
+  test(`purge leaves a day replaced after listing untouched (${versioned ? 'versioned' : 'legacy'})`, async (t) => {
+    const previous = globalThis.window;
+    t.after(() => { globalThis.window = previous; });
+    const api = await import(`./storage.js?replaced-day=${++replacedDayModule}`);
+    const paths = Array.from({ length: 9 }, (_, i) => `logs/2028-03-0${i + 1}.json`);
+    const days = new Map(paths.map(path => [path, { walk: 1 }]));
+    const versions = new Map(paths.map(path => [path, 1]));
+    const reads = new Map();
+    let releaseReads;
+    const held = new Promise(resolve => { releaseReads = resolve; });
+    let heldCount = 0;
+    let allHeld;
+    const eightHeld = new Promise(resolve => { allHeld = resolve; });
+    const read = async (path) => {
+      reads.set(path, (reads.get(path) || 0) + 1);
+      // The first read of each day is the purge's history snapshot; the
+      // second is its write. Hold the first batch's writes at their reads.
+      if (reads.get(path) === 2 && path !== paths[8]) {
+        if (++heldCount === 8) allHeld();
+        await held;
+      }
+      return structuredClone(days.get(path) ?? null);
+    };
+    const commit = (path, value, opts = {}) => {
+      if (opts.ifMatch && opts.ifMatch !== `v${versions.get(path)}`) {
+        throw Object.assign(new Error('conflict'), { code: 'conflict' });
+      }
+      days.set(path, structuredClone(value));
+      versions.set(path, (versions.get(path) || 0) + 1);
+    };
+    globalThis.window = { mobius: {
+      online: true,
+      runtimeFeatures: { authoritativeVersionedReads: versioned },
+      storage: {
+        list: async () => paths.map(path => ({ name: path.slice(5), path, type: 'file' })),
+        get: read,
+        set: async (path, value) => { commit(path, value); },
+        getWithVersion: async (path) => {
+          const value = await read(path);
+          return { value, version: `v${versions.get(path)}` };
+        },
+        durableWrite: async (path, value, opts) => {
+          commit(path, value, opts);
+          return { durability: 'synced' };
+        },
+        onConflict: () => () => {},
+      },
+    } };
+
+    const purge = api.purgeHabit('walk');
+    await eightHeld;
+    commit(paths[8], ['replaced']);
+    releaseReads();
+    await purge;
+    for (const path of paths.slice(0, 8)) assert.deepEqual(days.get(path), {});
+    assert.deepEqual(days.get(paths[8]), ['replaced']);
+  });
+}
+
+test('conflict replay of a purge leaves a replaced non-day body untouched', async (t) => {
+  const previous = globalThis.window;
+  t.after(() => { globalThis.window = previous; });
+  const api = await import('./storage.js?replay-replaced-day');
+  let listener;
+  const writes = [];
+  globalThis.window = { mobius: {
+    online: true,
+    runtimeFeatures: { authoritativeVersionedReads: true },
+    storage: {
+      get: async () => null,
+      getWithVersion: async () => ({ value: ['replaced'], version: 'v2' }),
+      durableWrite: async (path) => { writes.push(path); return { durability: 'synced' }; },
+      onConflict: (fn) => { listener = fn; return () => {}; },
+    },
+  } };
+  await api.getDayLog('2028-03-09');
+  const handled = await listener({
+    path: 'logs/2028-03-09.json',
+    conflictContext: { kind: 'habits-day-entry', id: 'purge-1', habitId: 'walk', operation: 'delete' },
+  });
+  assert.equal(handled, true);
+  assert.deepEqual(writes, []);
+});
+
+test('purge still attempts later batches after a refused day and reports the failure', async t => {
+  const previous = globalThis.window;
+  t.after(() => { globalThis.window = previous; });
+  const names = Array.from({ length: 10 }, (_, i) => `2028-02-${i + 10}.json`);
+  const writes = [];
+  globalThis.window = { mobius: { storage: {
+    list: async () => names.map(name => ({ name, path: `logs/${name}`, type: 'file' })),
+    get: async () => ({ walk: 1 }),
+    set: async path => {
+      writes.push(path);
+      if (path.endsWith(names[0])) throw new Error('refused day');
+    },
+  } } };
+  await assert.rejects(purgeHabit('walk'), /refused day/);
+  assert.deepEqual(writes.sort(), names.map(name => `logs/${name}`));
+});
