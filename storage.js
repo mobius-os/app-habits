@@ -143,8 +143,19 @@ export function subscribeHabits(cb) {
   return window.mobius.storage.subscribe(HABITS, (v) => cb(v || []));
 }
 
+// The legacy set helper may resolve even for a rejected write. Treat a
+// queued change as saved, but let a permanent rejection reach the caller.
+async function saveDocument(path, value) {
+  const storage = window.mobius.storage;
+  if (typeof storage.durableWrite === 'function') {
+    await storage.durableWrite(path, value, { kind: 'json' });
+  } else {
+    await storage.set(path, value);
+  }
+}
+
 export async function saveHabits(habits) {
-  await window.mobius.storage.set(HABITS, habits);
+  await saveDocument(HABITS, habits);
 }
 
 // Save one form submission while enforcing the timer invariant from the
@@ -300,7 +311,7 @@ export function toggleTimerState(habitId, date, nowMs = Date.now()) {
         runningSince: null,
       };
     const next = { ...all, [habitId]: record };
-    await window.mobius.storage.set(TIMERS, next);
+    await saveDocument(TIMERS, next);
     return record;
   });
 }
@@ -320,7 +331,7 @@ export function pauseTimerState(habitId, date, nowMs = Date.now()) {
         runningSince: null,
       };
     const next = { ...all, [habitId]: record };
-    await window.mobius.storage.set(TIMERS, next);
+    await saveDocument(TIMERS, next);
     return record;
   });
 }
@@ -330,7 +341,7 @@ export function clearTimerState(habitId) {
     const all = (await window.mobius.storage.get(TIMERS)) || {};
     if (!(habitId in all)) return all;
     const { [habitId]: _drop, ...rest } = all;
-    await window.mobius.storage.set(TIMERS, rest);
+    await saveDocument(TIMERS, rest);
     return rest;
   });
 }

@@ -524,6 +524,33 @@ async function actualRuntime(t) {
   return { server, runtime, api };
 }
 
+for (const path of ['habits.json', 'timers.json']) {
+  test(`a refused ${path} save cannot finish disabling a timer`, {
+    skip: !frontendModules && 'set MOBIUS_FRONTEND_NODE_MODULES for the runtime tests',
+  }, async t => {
+    const { api, server } = await actualRuntime(t);
+    const enabled = { id: 'walk', useTimer: true };
+    const disabled = { ...enabled, useTimer: false };
+    server.seed('habits.json', [enabled]);
+    server.seed('timers.json', { walk: { date: '2030-01-01', elapsedMs: 42, runningSince: null } });
+    server.forceWrite(path, 413);
+    await assert.rejects(api.saveHabitsWithTimerPolicy([disabled], disabled), { status: 413 });
+    assert.deepEqual(server.serverValue('habits.json'), [enabled]);
+  });
+}
+
+test('a transient habit save still queues and syncs on reconnect', {
+  skip: !frontendModules && 'set MOBIUS_FRONTEND_NODE_MODULES for the runtime tests',
+}, async t => {
+  const { api, server, runtime } = await actualRuntime(t);
+  const habits = [{ id: 'walk', useTimer: true }];
+  server.forceWrite('habits.json', 503);
+  await api.saveHabits(habits);
+  assert.equal(await runtime.pendingCount(), 1);
+  await runtime._drain();
+  assert.deepEqual(server.serverValue('habits.json'), habits);
+});
+
 for (const value of [4, null]) {
   test(`runtime rejection refreshes history after a queued ${value === null ? 'deletion and purge' : 'mutation'}`, {
     skip: !frontendModules && 'set MOBIUS_FRONTEND_NODE_MODULES to run the actual-runtime regressions',
