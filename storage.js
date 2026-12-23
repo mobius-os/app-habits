@@ -34,9 +34,9 @@ function publicDayLog(raw) {
   return values;
 }
 
-// Returns `raw` itself when the intent changes nothing, so callers skip the
-// write. A delete only applies to a day log that still holds the habit: a body
-// replaced since it was listed (an array, another document) is left untouched.
+// Returns `raw` itself when the intent changes nothing. A delete only applies to
+// a day log that still holds the habit: a body replaced since it was listed (an
+// array, another document) is left untouched.
 function applyDayIntent(raw, intent) {
   if (intent.operation === 'delete'
       && !(isDayLog(raw) && Object.prototype.hasOwnProperty.call(raw, intent.habitId))) return raw;
@@ -66,6 +66,8 @@ function applyDayIntent(raw, intent) {
 let recoveryStorage = null;
 let detachRecovery = null;
 let recoveredIntents = new Set();
+// Day intents this frame queued that the server has not accepted, by path.
+let queuedIntents = new Map();
 function ensureDayConflictRecovery() {
   const storage = window.mobius?.storage;
   if (storage === recoveryStorage) return;
@@ -73,6 +75,7 @@ function ensureDayConflictRecovery() {
   recoveryStorage = storage;
   detachRecovery = null;
   recoveredIntents = new Set();
+  queuedIntents = new Map();
   if (window.mobius?.runtimeFeatures?.authoritativeVersionedReads !== true
       || !storage?.onConflict || !storage?.getWithVersion || !storage?.durableWrite) return;
   detachRecovery = storage.onConflict(async (conflict) => {
@@ -230,13 +233,29 @@ async function writeDayIntent(dateStr, intent) {
       && storage.getWithVersion && storage.durableWrite && storage.onConflict) {
     const current = await storage.getWithVersion(path, 'json');
     const raw = current?.value ?? {};
-    const next = applyDayIntent(raw, intent);
-    if (next === raw) return publicDayLog(raw);
-    await storage.durableWrite(path, next, {
+    const absentOnServer = applyDayIntent(raw, intent) === raw;
+    // An online versioned read omits this path's queued write, and the write
+    // below replaces it. So a delete is only done once the queued state lacks
+    // the habit too, and other queued changes are replayed over the server body.
+    let queued = queuedIntents.get(path) ?? [];
+    if (absentOnServer || queued.length) {
+      const local = (await storage.get(path)) ?? {};
+      if (absentOnServer && applyDayIntent(local, intent) === local) return publicDayLog(local);
+      const accepted = current?.offline
+        ? await storage.pendingCount() === 0
+        : JSON.stringify(local) === JSON.stringify(raw);
+      if (accepted || !isDayLog(raw)) queued = [];
+    }
+    // An offline read already contains the queued changes.
+    const replayed = current?.offline ? [] : queued;
+    const next = [...replayed, intent].reduce(applyDayIntent, raw);
+    queuedIntents.delete(path);
+    const result = await storage.durableWrite(path, next, {
       kind: 'json',
       ...(current?.version ? { ifMatch: current.version } : { ifNoneMatch: true }),
       conflictContext: intent,
     });
+    if (result?.durability === 'queued') queuedIntents.set(path, [...queued, intent]);
     return publicDayLog(next);
   }
   const current = (await storage.get(path)) ?? {};
@@ -244,6 +263,15 @@ async function writeDayIntent(dateStr, intent) {
   if (next === current) return publicDayLog(current);
   await storage.set(path, next);
   return publicDayLog(next);
+}
+
+// Delete a habit with its history and timer. History must be available before
+// the habit is removed: once it is gone there is nothing left to retry from.
+// `currentHabits` is read after that wait so newer habit edits are kept.
+export async function deleteHabit(habitId, currentHabits) {
+  if (await loadAllLogs() === null) throw new Error('Habit history is not fully available');
+  await saveHabits(currentHabits().filter((habit) => habit.id !== habitId));
+  await purgeHabit(habitId);
 }
 
 // Scrub a habit's id from every day-log when the habit is deleted, so its
@@ -263,8 +291,8 @@ export async function purgeHabit(habitId) {
     );
     failure ??= results.find(result => result.status === 'rejected');
   }
-  if (failure) throw failure.reason;
   await clearTimerState(habitId);
+  if (failure) throw failure.reason;
 }
 
 // --- in-app stopwatch (per timer-enabled habit, "today" only) ---

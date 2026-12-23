@@ -551,6 +551,158 @@ test('a transient habit save still queues and syncs on reconnect', {
   assert.deepEqual(server.serverValue('habits.json'), habits);
 });
 
+const runtimeOnly = { skip: !frontendModules && 'set MOBIUS_FRONTEND_NODE_MODULES for the runtime tests' };
+
+// Refuse matching requests with a retryable 503 until released; reads (or
+// writes) that do not match keep working, as in a partial server outage.
+function failRequests(t, matches) {
+  const { fetch } = globalThis;
+  let failing = true;
+  t.after(() => { failing = false; });
+  globalThis.fetch = async (url, init = {}) => (
+    failing && matches(url, init.method || 'GET')
+      ? { ok: false, status: 503, headers: { get: () => null } }
+      : fetch(url, init)
+  );
+  return () => { failing = false; };
+}
+const isWrite = (_url, method) => method === 'PUT';
+const isListing = (url) => url.includes('/apps-list/');
+
+for (const caller of ['clear', 'habit deletion']) {
+  const remove = (api, date) => (caller === 'clear'
+    ? api.setEntry(date, 'walk', null)
+    : api.deleteHabit('walk', () => [{ id: 'walk' }, { id: 'read' }]));
+
+  test(`a queued check-in never reaches the server after a ${caller}`, runtimeOnly, async t => {
+    const { api, server, runtime } = await actualRuntime(t);
+    const path = 'logs/2030-06-02.json';
+    server.seed('logs/2030-06-01.json', { read: 5 });
+    server.seed(path, { read: 1 });
+    const recover = failRequests(t, isWrite);
+    await api.setEntry('2030-06-02', 'walk', 1);
+    await remove(api, '2030-06-02');
+    assert.deepEqual((await api.loadAllLogs())['2030-06-02'], { read: 1 });
+    recover();
+    await runtime._drain();
+    assert.equal(await runtime.pendingCount(), 0);
+    assert.deepEqual(server.serverValue(path), { read: 1 });
+    assert.deepEqual(server.serverValue('logs/2030-06-01.json'), { read: 5 });
+  });
+
+  test(`a ${caller} keeps other queued changes to the same day`, runtimeOnly, async t => {
+    const { api, server, runtime } = await actualRuntime(t);
+    const path = 'logs/2030-06-02.json';
+    server.seed(path, { run: 1 });
+    await api.loadAllLogs();
+    server.setOnline(false);
+    await api.setEntry('2030-06-02', 'walk', 1);
+    await api.setEntry('2030-06-02', 'run', null);
+    const recover = failRequests(t, isWrite);
+    server.setOnline(true);
+    await api.adjustEntry('2030-06-02', 'read', 2000);
+    await remove(api, '2030-06-02');
+    recover();
+    await runtime._drain();
+    const { _mobius, ...values } = server.serverValue(path);
+    assert.deepEqual(values, { read: 2000 });
+  });
+
+  test(`a ${caller} cancels a check-in queued by an earlier frame`, runtimeOnly, async t => {
+    const { api, server, runtime } = await actualRuntime(t);
+    const recover = failRequests(t, isWrite);
+    await api.setEntry('2030-06-02', 'walk', 1);
+    const reopened = await import(`./storage.js?actual-runtime=${++runtimeTestModule}`);
+    await remove(reopened, '2030-06-02');
+    recover();
+    await runtime._drain();
+    assert.deepEqual(server.serverValue('logs/2030-06-02.json'), {});
+  });
+}
+
+test('a synced day change is not replayed over a later change from another device', runtimeOnly, async t => {
+  const { api, server, runtime } = await actualRuntime(t);
+  const path = 'logs/2030-06-02.json';
+  const recover = failRequests(t, isWrite);
+  await api.setEntry('2030-06-02', 'walk', 1);
+  recover();
+  await runtime._drain();
+  server.seed(path, { walk: 3 });
+  await api.setEntry('2030-06-02', 'read', 1);
+  assert.deepEqual(server.serverValue(path), { walk: 3, read: 1 });
+  server.setOnline(false);
+  await api.setEntry('2030-06-02', 'run', 1);
+  server.setOnline(true);
+  await runtime._drain();
+  assert.deepEqual(server.serverValue(path), { walk: 3, read: 1, run: 1 });
+});
+
+test('clearing a queued check-in leaves a replaced non-day file untouched', runtimeOnly, async t => {
+  const { api, server, runtime } = await actualRuntime(t);
+  const path = 'logs/2030-06-02.json';
+  const recover = failRequests(t, isWrite);
+  await api.setEntry('2030-06-02', 'walk', 1);
+  server.seed(path, ['replaced']);
+  await api.setEntry('2030-06-02', 'walk', null);
+  recover();
+  await runtime._drain();
+  assert.equal(await runtime.pendingCount(), 0);
+  assert.deepEqual(server.serverValue(path), ['replaced']);
+});
+
+const timer = { date: '2030-06-01', elapsedMs: 42, runningSince: 1 };
+function seedHabitWithHistory(server) {
+  server.seed('habits.json', [{ id: 'walk' }, { id: 'read' }]);
+  server.seed('timers.json', { walk: timer });
+  server.seed('logs/2030-06-01.json', { walk: 1, read: 2 });
+}
+const storedState = (server) => ['habits.json', 'timers.json', 'logs/2030-06-01.json'].map(server.serverValue);
+
+test('a habit whose history cannot be listed stays intact until deletion is retried', runtimeOnly, async t => {
+  const { api, server } = await actualRuntime(t);
+  seedHabitWithHistory(server);
+  const before = structuredClone(storedState(server));
+  const recover = failRequests(t, isListing);
+  const habits = () => server.serverValue('habits.json');
+  await assert.rejects(api.deleteHabit('walk', habits), /not fully available/);
+  assert.deepEqual(storedState(server), before);
+  recover();
+  await api.deleteHabit('walk', habits);
+  assert.deepEqual(storedState(server), [[{ id: 'read' }], {}, { read: 2 }]);
+});
+
+test('a listing lost after the habit is removed still finishes the cleanup', runtimeOnly, async t => {
+  const { api, server } = await actualRuntime(t);
+  seedHabitWithHistory(server);
+  let habitSaved = false;
+  failRequests(t, (url, method) => {
+    if (method === 'PUT' && url.includes('habits.json')) habitSaved = true;
+    return habitSaved && isListing(url);
+  });
+  await api.deleteHabit('walk', () => server.serverValue('habits.json'));
+  assert.deepEqual(storedState(server), [[{ id: 'read' }], {}, { read: 2 }]);
+});
+
+test('a refused habit removal leaves its history and timer intact', runtimeOnly, async t => {
+  const { api, server } = await actualRuntime(t);
+  seedHabitWithHistory(server);
+  const before = structuredClone(storedState(server));
+  server.forceWrite('habits.json', 413);
+  await assert.rejects(api.deleteHabit('walk', () => server.serverValue('habits.json')), { status: 413 });
+  assert.deepEqual(storedState(server), before);
+});
+
+test('habit deletion removes a check-in restored when its queued clear is refused', runtimeOnly, async t => {
+  const { api, server } = await actualRuntime(t);
+  seedHabitWithHistory(server);
+  server.forceWrite('logs/2030-06-01.json', 503);
+  await api.setEntry('2030-06-01', 'walk', null);
+  // Saving the shorter habit list drains the queue, which refuses the clear.
+  server.forceWrite('logs/2030-06-01.json', 422);
+  await api.deleteHabit('walk', () => server.serverValue('habits.json'));
+  assert.deepEqual(storedState(server), [[{ id: 'read' }], {}, { read: 2 }]);
+});
+
 for (const value of [4, null]) {
   test(`runtime rejection refreshes history after a queued ${value === null ? 'deletion and purge' : 'mutation'}`, {
     skip: !frontendModules && 'set MOBIUS_FRONTEND_NODE_MODULES to run the actual-runtime regressions',
@@ -854,7 +1006,7 @@ test('conflict replay of a purge leaves a replaced non-day body untouched', asyn
   assert.deepEqual(writes, []);
 });
 
-test('purge still attempts later batches after a refused day and reports the failure', async t => {
+test('purge still attempts later batches and clears the timer after a refused day, then reports the failure', async t => {
   const previous = globalThis.window;
   t.after(() => { globalThis.window = previous; });
   const names = Array.from({ length: 10 }, (_, i) => `2028-02-${i + 10}.json`);
@@ -868,5 +1020,5 @@ test('purge still attempts later batches after a refused day and reports the fai
     },
   } } };
   await assert.rejects(purgeHabit('walk'), /refused day/);
-  assert.deepEqual(writes.sort(), names.map(name => `logs/${name}`));
+  assert.deepEqual(writes.sort(), [...names.map(name => `logs/${name}`), 'timers.json']);
 });

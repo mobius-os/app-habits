@@ -344,8 +344,7 @@ export default function Habits({ appId, token }) {
 
   const deleteHabit = useCallback((id) => attemptWrite(
     'deleteHabit', 'Couldn’t delete your habit.', async () => {
-      await store.saveHabits(habitsRef.current.filter((h) => h.id !== id));
-      await store.purgeHabit(id);   // scrub the habit's id from every day-log
+      await store.deleteHabit(id, () => habitsRef.current);
       signal('item_deleted', { type: 'habit' });
       setAllLogs((prev) => {
         const copy = {};
