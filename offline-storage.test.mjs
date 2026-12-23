@@ -4,7 +4,7 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 
-import { adjustEntry, getDayLog, loadAllLogs, loadHabits, saveHabits, setEntry } from './storage.js';
+import { adjustEntry, getDayLog, loadAllLogs, loadHabits, purgeHabit, saveHabits, setEntry } from './storage.js';
 
 test('offline manifest is backed by the Mobius storage runtime', async () => {
   const manifest = JSON.parse(readFileSync(new URL('./mobius.json', import.meta.url), 'utf8'));
@@ -504,24 +504,30 @@ let runtimeTestModule = 0;
 async function actualRuntime(t) {
   const globals = ['window', 'document', 'navigator', 'fetch', 'indexedDB', 'IDBKeyRange', 'crypto'];
   const previous = new Map(globals.map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
-  let runtime;
+  const runtimes = [];
   t.after(() => {
-    runtime?._destroy();
+    for (const runtime of runtimes) runtime._destroy();
     for (const [key, descriptor] of previous) {
       if (descriptor) Object.defineProperty(globalThis, key, descriptor);
       else delete globalThis[key];
     }
   });
   const frontend = resolve(frontendModules, '..');
-  const { freshEnv } = await import(pathToFileURL(resolve(frontend, 'src/lib/__tests__/mobiusRuntimeHarness.mjs')));
+  const { freshEnv, waitFor } = await import(pathToFileURL(resolve(frontend, 'src/lib/__tests__/mobiusRuntimeHarness.mjs')));
   const { makeStorage } = await import(pathToFileURL(resolve(frontend, 'public/mobius-runtime.js')));
   delete globalThis.window;
   const { server } = freshEnv();
   const payload = Buffer.from(JSON.stringify({ scope: 'app', app_id: '1', rev: '1' })).toString('base64url');
-  runtime = makeStorage({ appId: '1', getToken: async () => `header.${payload}.signature` });
-  window.mobius = { storage: runtime, runtimeFeatures: { authoritativeVersionedReads: true }, online: true };
-  const api = await import(`./storage.js?actual-runtime=${++runtimeTestModule}`);
-  return { server, runtime, api };
+  // Tabs share the browser's queue but not app memory; `window.mobius` is the
+  // most recently opened tab's.
+  const openTab = () => {
+    const runtime = makeStorage({ appId: '1', getToken: async () => `header.${payload}.signature` });
+    runtimes.push(runtime);
+    window.mobius = { storage: runtime, runtimeFeatures: { authoritativeVersionedReads: true }, online: true };
+    return import(`./storage.js?actual-runtime=${++runtimeTestModule}`);
+  };
+  const api = await openTab();
+  return { server, runtime: runtimes[0], api, openTab, waitFor };
 }
 
 for (const path of ['habits.json', 'timers.json']) {
@@ -549,6 +555,277 @@ test('a transient habit save still queues and syncs on reconnect', {
   assert.equal(await runtime.pendingCount(), 1);
   await runtime._drain();
   assert.deepEqual(server.serverValue('habits.json'), habits);
+});
+
+const runtimeOnly = { skip: !frontendModules && 'set MOBIUS_FRONTEND_NODE_MODULES for the runtime tests' };
+
+// Refuse matching requests with a retryable 503 until released; reads (or
+// writes) that do not match keep working, as in a partial server outage.
+function failRequests(t, matches) {
+  const { fetch } = globalThis;
+  let failing = true;
+  t.after(() => { failing = false; });
+  globalThis.fetch = async (url, init = {}) => (
+    failing && matches(url, init.method || 'GET')
+      ? { ok: false, status: 503, headers: { get: () => null } }
+      : fetch(url, init)
+  );
+  return () => { failing = false; };
+}
+const isWrite = (_url, method) => method === 'PUT';
+const isListing = (url) => url.includes('/apps-list/');
+
+for (const caller of ['clear', 'habit deletion']) {
+  const remove = (api, date) => (caller === 'clear'
+    ? api.setEntry(date, 'walk', null)
+    : api.deleteHabit('walk', () => [{ id: 'walk' }, { id: 'read' }]));
+
+  test(`a queued check-in never reaches the server after a ${caller}`, runtimeOnly, async t => {
+    const { api, server, runtime } = await actualRuntime(t);
+    const path = 'logs/2030-06-02.json';
+    server.seed('logs/2030-06-01.json', { read: 5 });
+    server.seed(path, { read: 1 });
+    const recover = failRequests(t, isWrite);
+    await api.setEntry('2030-06-02', 'walk', 1);
+    await remove(api, '2030-06-02');
+    assert.deepEqual((await api.loadAllLogs())['2030-06-02'], { read: 1 });
+    recover();
+    await runtime._drain();
+    assert.equal(await runtime.pendingCount(), 0);
+    assert.deepEqual(server.serverValue(path), { read: 1 });
+    assert.deepEqual(server.serverValue('logs/2030-06-01.json'), { read: 5 });
+  });
+
+  test(`a ${caller} keeps other queued changes to the same day`, runtimeOnly, async t => {
+    const { api, server, runtime } = await actualRuntime(t);
+    const path = 'logs/2030-06-02.json';
+    server.seed(path, { run: 1 });
+    await api.loadAllLogs();
+    server.setOnline(false);
+    await api.setEntry('2030-06-02', 'walk', 1);
+    await api.setEntry('2030-06-02', 'run', null);
+    const recover = failRequests(t, isWrite);
+    server.setOnline(true);
+    await api.adjustEntry('2030-06-02', 'read', 2000);
+    await remove(api, '2030-06-02');
+    recover();
+    await runtime._drain();
+    const { _mobius, ...values } = server.serverValue(path);
+    assert.deepEqual(values, { read: 2000 });
+  });
+
+  test(`a ${caller} cancels a check-in queued by an earlier frame`, runtimeOnly, async t => {
+    const { api, server, runtime } = await actualRuntime(t);
+    const recover = failRequests(t, isWrite);
+    await api.setEntry('2030-06-02', 'walk', 1);
+    const reopened = await import(`./storage.js?actual-runtime=${++runtimeTestModule}`);
+    await remove(reopened, '2030-06-02');
+    recover();
+    await runtime._drain();
+    assert.deepEqual(server.serverValue('logs/2030-06-02.json'), {});
+  });
+}
+
+test('a synced day change is not replayed over a later change from another device', runtimeOnly, async t => {
+  const { api, server, runtime } = await actualRuntime(t);
+  const path = 'logs/2030-06-02.json';
+  const recover = failRequests(t, isWrite);
+  await api.setEntry('2030-06-02', 'walk', 1);
+  recover();
+  await runtime._drain();
+  server.seed(path, { walk: 3 });
+  await api.setEntry('2030-06-02', 'read', 1);
+  assert.deepEqual(server.serverValue(path), { walk: 3, read: 1 });
+  server.setOnline(false);
+  await api.setEntry('2030-06-02', 'run', 1);
+  server.setOnline(true);
+  await runtime._drain();
+  assert.deepEqual(server.serverValue(path), { walk: 3, read: 1, run: 1 });
+});
+
+test('a day change synced before going offline again is not replayed while another file waits', runtimeOnly, async t => {
+  const { api, server, runtime } = await actualRuntime(t);
+  const path = 'logs/2030-06-02.json';
+  server.setOnline(false);
+  await api.setEntry('2030-06-02', 'walk', 1);
+  server.setOnline(true);
+  await runtime._drain();
+  server.seed(path, { walk: 3 });
+  server.setOnline(false);
+  await api.toggleTimerState('walk', '2030-06-02', 0);
+  await api.setEntry('2030-06-02', 'run', 1);
+  server.setOnline(true);
+  await api.setEntry('2030-06-02', 'read', 5);
+  await runtime._drain();
+  assert.deepEqual(server.serverValue(path), { walk: 3, run: 1, read: 5 });
+});
+
+test('a synced day change is not replayed while another tab has a change queued', runtimeOnly, async t => {
+  const { api, server, runtime, openTab } = await actualRuntime(t);
+  const path = 'logs/2030-06-02.json';
+  const recover = failRequests(t, isWrite);
+  await api.setEntry('2030-06-02', 'walk', 1);
+  recover();
+  await runtime._drain();
+  server.seed(path, { walk: 3 });
+  const tabA = window.mobius;
+  const tabB = await openTab();
+  const recoverAgain = failRequests(t, isWrite);
+  await tabB.setEntry('2030-06-02', 'read', 5);
+  window.mobius = tabA;
+  await api.setEntry('2030-06-02', 'run', 1);
+  recoverAgain();
+  await runtime._drain();
+  const { walk, run } = server.serverValue(path);
+  assert.deepEqual({ walk, run }, { walk: 3, run: 1 });
+});
+
+test('a synced day change is not replayed while a later change is queued', runtimeOnly, async t => {
+  const { api, server, runtime } = await actualRuntime(t);
+  const path = 'logs/2030-06-02.json';
+  const recover = failRequests(t, isWrite);
+  await api.setEntry('2030-06-02', 'walk', 1);
+  recover();
+  await runtime._drain();
+  const recoverAgain = failRequests(t, isWrite);
+  await api.setEntry('2030-06-02', 'run', 1);
+  server.seed(path, { walk: 3 });
+  await api.setEntry('2030-06-02', 'read', 5);
+  recoverAgain();
+  await runtime._drain();
+  assert.deepEqual(server.serverValue(path), { walk: 3, run: 1, read: 5 });
+});
+
+test('queued day changes survive when another device saved the same day first', runtimeOnly, async t => {
+  const { api, server, runtime } = await actualRuntime(t);
+  const path = 'logs/2030-06-02.json';
+  server.seed(path, { walk: 1 });
+  await api.loadAllLogs();
+  const recover = failRequests(t, isWrite);
+  await api.setEntry('2030-06-02', 'walk', 2);
+  server.seed(path, { walk: 2 });
+  await api.setEntry('2030-06-02', 'run', 1);
+  server.setOnline(false);
+  await api.setEntry('2030-06-02', 'sleep', 1);
+  server.setOnline(true);
+  await api.setEntry('2030-06-02', 'read', 5);
+  recover();
+  await runtime._drain();
+  assert.deepEqual(server.serverValue(path), { walk: 2, run: 1, sleep: 1, read: 5 });
+});
+
+test('changes queued offline for a new day survive further changes once online', runtimeOnly, async t => {
+  const { api, server, runtime } = await actualRuntime(t);
+  server.setOnline(false);
+  await api.setEntry('2030-06-02', 'walk', 1);
+  await api.setEntry('2030-06-02', 'run', 1);
+  const recover = failRequests(t, isWrite);
+  server.setOnline(true);
+  await api.setEntry('2030-06-02', 'read', 5);
+  await api.setEntry('2030-06-02', 'run', null);
+  recover();
+  await runtime._drain();
+  assert.deepEqual(server.serverValue('logs/2030-06-02.json'), { walk: 1, read: 5 });
+});
+
+test('a change whose conflict recovery is still being saved survives a later change', runtimeOnly, async t => {
+  const { api, server, runtime, waitFor } = await actualRuntime(t);
+  const path = 'logs/2030-06-02.json';
+  server.seed(path, { sleep: 1 });
+  await api.loadAllLogs();
+  server.setOnline(false);
+  await api.adjustEntry('2030-06-02', 'walk', 1000);
+  server.seed(path, { sleep: 2 });
+  let refused = false;
+  const recover = failRequests(t, (_url, method) => {
+    if (method !== 'PUT') return false;
+    const recovering = refused;
+    refused = true;
+    return recovering;
+  });
+  let settleRecovery;
+  const { durableWrite } = runtime;
+  runtime.durableWrite = async (...args) => {
+    runtime.durableWrite = durableWrite;
+    const result = await durableWrite(...args);
+    await new Promise((resolve) => { settleRecovery = resolve; });
+    return result;
+  };
+  server.setOnline(true);
+  await runtime._drain();
+  await waitFor(() => settleRecovery);
+  await api.setEntry('2030-06-02', 'run', 1);
+  settleRecovery();
+  recover();
+  await runtime._drain();
+  const { _mobius, ...values } = server.serverValue(path);
+  assert.deepEqual(values, { sleep: 2, walk: 1000, run: 1 });
+});
+
+test('clearing a queued check-in leaves a replaced non-day file untouched', runtimeOnly, async t => {
+  const { api, server, runtime } = await actualRuntime(t);
+  const path = 'logs/2030-06-02.json';
+  const recover = failRequests(t, isWrite);
+  await api.setEntry('2030-06-02', 'walk', 1);
+  server.seed(path, ['replaced']);
+  await api.setEntry('2030-06-02', 'walk', null);
+  recover();
+  await runtime._drain();
+  assert.equal(await runtime.pendingCount(), 0);
+  assert.deepEqual(server.serverValue(path), ['replaced']);
+});
+
+const timer = { date: '2030-06-01', elapsedMs: 42, runningSince: 1 };
+function seedHabitWithHistory(server) {
+  server.seed('habits.json', [{ id: 'walk' }, { id: 'read' }]);
+  server.seed('timers.json', { walk: timer });
+  server.seed('logs/2030-06-01.json', { walk: 1, read: 2 });
+}
+const storedState = (server) => ['habits.json', 'timers.json', 'logs/2030-06-01.json'].map(server.serverValue);
+
+test('a habit whose history cannot be listed stays intact until deletion is retried', runtimeOnly, async t => {
+  const { api, server } = await actualRuntime(t);
+  seedHabitWithHistory(server);
+  const before = structuredClone(storedState(server));
+  const recover = failRequests(t, isListing);
+  const habits = () => server.serverValue('habits.json');
+  await assert.rejects(api.deleteHabit('walk', habits), /not fully available/);
+  assert.deepEqual(storedState(server), before);
+  recover();
+  await api.deleteHabit('walk', habits);
+  assert.deepEqual(storedState(server), [[{ id: 'read' }], {}, { read: 2 }]);
+});
+
+test('a listing lost after the habit is removed still finishes the cleanup', runtimeOnly, async t => {
+  const { api, server } = await actualRuntime(t);
+  seedHabitWithHistory(server);
+  let habitSaved = false;
+  failRequests(t, (url, method) => {
+    if (method === 'PUT' && url.includes('habits.json')) habitSaved = true;
+    return habitSaved && isListing(url);
+  });
+  await api.deleteHabit('walk', () => server.serverValue('habits.json'));
+  assert.deepEqual(storedState(server), [[{ id: 'read' }], {}, { read: 2 }]);
+});
+
+test('a refused habit removal leaves its history and timer intact', runtimeOnly, async t => {
+  const { api, server } = await actualRuntime(t);
+  seedHabitWithHistory(server);
+  const before = structuredClone(storedState(server));
+  server.forceWrite('habits.json', 413);
+  await assert.rejects(api.deleteHabit('walk', () => server.serverValue('habits.json')), { status: 413 });
+  assert.deepEqual(storedState(server), before);
+});
+
+test('habit deletion removes a check-in restored when its queued clear is refused', runtimeOnly, async t => {
+  const { api, server } = await actualRuntime(t);
+  seedHabitWithHistory(server);
+  server.forceWrite('logs/2030-06-01.json', 503);
+  await api.setEntry('2030-06-01', 'walk', null);
+  // Saving the shorter habit list drains the queue, which refuses the clear.
+  server.forceWrite('logs/2030-06-01.json', 422);
+  await api.deleteHabit('walk', () => server.serverValue('habits.json'));
+  assert.deepEqual(storedState(server), [[{ id: 'read' }], {}, { read: 2 }]);
 });
 
 for (const value of [4, null]) {
@@ -705,3 +982,168 @@ for (const action of ['history', 'purge']) {
     }
   });
 }
+
+test('purge limits concurrent day updates and does not rewrite other JSON documents', async (t) => {
+  const previous = globalThis.window;
+  t.after(() => { globalThis.window = previous; });
+  const names = Array.from({ length: 28 }, (_, i) => `2028-02-${String(i + 1).padStart(2, '0')}.json`);
+  const writes = [];
+  let active = 0;
+  let peak = 0;
+  globalThis.window = { mobius: { storage: {
+    list: async () => [...names, 'backup.json', '2028-02-31.json'].map(name => ({
+      name, path: `logs/${name}`, type: 'file',
+    })),
+    get: async path => path === 'timers.json' ? {} : { walk: 1, read: 2 },
+    set: async (path, body) => {
+      peak = Math.max(peak, ++active);
+      await new Promise(resolve => setImmediate(resolve));
+      writes.push(path);
+      assert.deepEqual(body, { read: 2 });
+      active--;
+    },
+  } } };
+  const logs = await loadAllLogs();
+  await purgeHabit('walk');
+  assert.ok(peak <= 8, `peak concurrent day writes: ${peak}`);
+  assert.deepEqual(Object.keys(logs).sort(), names.map(name => name.slice(0, -5)));
+  assert.deepEqual(writes.sort(), names.map(name => `logs/${name}`));
+});
+
+test('a non-day body neither hides valid history nor blocks purging it', async (t) => {
+  const previous = globalThis.window;
+  t.after(() => { globalThis.window = previous; });
+  const days = new Map([
+    ['logs/2028-02-28.json', { walk: 1, read: 2 }],
+    ['logs/2028-02-29.json', ['not', 'a', 'day']],
+  ]);
+  const writes = [];
+  globalThis.window = { mobius: { storage: {
+    list: async () => [...days.keys()].map(path => ({ name: path.slice(5), path, type: 'file' })),
+    get: async path => structuredClone(days.get(path) ?? null),
+    set: async (path, body) => { writes.push(path); days.set(path, body); },
+  } } };
+  assert.deepEqual(await loadAllLogs(), { '2028-02-28': { walk: 1, read: 2 } });
+  await purgeHabit('walk');
+  assert.deepEqual(writes, ['logs/2028-02-28.json']);
+  assert.deepEqual(days.get('logs/2028-02-28.json'), { read: 2 });
+  assert.deepEqual(days.get('logs/2028-02-29.json'), ['not', 'a', 'day']);
+});
+
+test('purge reports failure instead of success when history is not fully available', async (t) => {
+  const previous = globalThis.window;
+  t.after(() => { globalThis.window = previous; });
+  const writes = [];
+  globalThis.window = { mobius: { online: true, storage: {
+    listWithStatus: async () => ({ complete: false, entries: [] }),
+    get: async () => ({ walk: { date: '2028-02-28', elapsedMs: 1, runningSince: null } }),
+    set: async path => { writes.push(path); },
+  } } };
+  await assert.rejects(purgeHabit('walk'), /not fully available/);
+  assert.deepEqual(writes, []);
+});
+
+// Nine days, so the last one waits for a second batch. While the first eight
+// writes hold their reads, the ninth file is replaced with a non-day document.
+let replacedDayModule = 0;
+for (const versioned of [false, true]) {
+  test(`purge leaves a day replaced after listing untouched (${versioned ? 'versioned' : 'legacy'})`, async (t) => {
+    const previous = globalThis.window;
+    t.after(() => { globalThis.window = previous; });
+    const api = await import(`./storage.js?replaced-day=${++replacedDayModule}`);
+    const paths = Array.from({ length: 9 }, (_, i) => `logs/2028-03-0${i + 1}.json`);
+    const days = new Map(paths.map(path => [path, { walk: 1 }]));
+    const versions = new Map(paths.map(path => [path, 1]));
+    const reads = new Map();
+    let releaseReads;
+    const held = new Promise(resolve => { releaseReads = resolve; });
+    let heldCount = 0;
+    let allHeld;
+    const eightHeld = new Promise(resolve => { allHeld = resolve; });
+    const read = async (path) => {
+      reads.set(path, (reads.get(path) || 0) + 1);
+      // The first read of each day is the purge's history snapshot; the
+      // second is its write. Hold the first batch's writes at their reads.
+      if (reads.get(path) === 2 && path !== paths[8]) {
+        if (++heldCount === 8) allHeld();
+        await held;
+      }
+      return structuredClone(days.get(path) ?? null);
+    };
+    const commit = (path, value, opts = {}) => {
+      if (opts.ifMatch && opts.ifMatch !== `v${versions.get(path)}`) {
+        throw Object.assign(new Error('conflict'), { code: 'conflict' });
+      }
+      days.set(path, structuredClone(value));
+      versions.set(path, (versions.get(path) || 0) + 1);
+    };
+    globalThis.window = { mobius: {
+      online: true,
+      runtimeFeatures: { authoritativeVersionedReads: versioned },
+      storage: {
+        list: async () => paths.map(path => ({ name: path.slice(5), path, type: 'file' })),
+        get: read,
+        set: async (path, value) => { commit(path, value); },
+        getWithVersion: async (path) => {
+          const value = await read(path);
+          return { value, version: `v${versions.get(path)}` };
+        },
+        durableWrite: async (path, value, opts) => {
+          commit(path, value, opts);
+          return { durability: 'synced' };
+        },
+        onConflict: () => () => {},
+      },
+    } };
+
+    const purge = api.purgeHabit('walk');
+    await eightHeld;
+    commit(paths[8], ['replaced']);
+    releaseReads();
+    await purge;
+    for (const path of paths.slice(0, 8)) assert.deepEqual(days.get(path), {});
+    assert.deepEqual(days.get(paths[8]), ['replaced']);
+  });
+}
+
+test('conflict replay of a purge leaves a replaced non-day body untouched', async (t) => {
+  const previous = globalThis.window;
+  t.after(() => { globalThis.window = previous; });
+  const api = await import('./storage.js?replay-replaced-day');
+  let listener;
+  const writes = [];
+  globalThis.window = { mobius: {
+    online: true,
+    runtimeFeatures: { authoritativeVersionedReads: true },
+    storage: {
+      get: async () => null,
+      getWithVersion: async () => ({ value: ['replaced'], version: 'v2' }),
+      durableWrite: async (path) => { writes.push(path); return { durability: 'synced' }; },
+      onConflict: (fn) => { listener = fn; return () => {}; },
+    },
+  } };
+  await api.getDayLog('2028-03-09');
+  const handled = await listener({
+    path: 'logs/2028-03-09.json',
+    conflictContext: { kind: 'habits-day-entry', id: 'purge-1', habitId: 'walk', operation: 'delete' },
+  });
+  assert.equal(handled, true);
+  assert.deepEqual(writes, []);
+});
+
+test('purge still attempts later batches and clears the timer after a refused day, then reports the failure', async t => {
+  const previous = globalThis.window;
+  t.after(() => { globalThis.window = previous; });
+  const names = Array.from({ length: 10 }, (_, i) => `2028-02-${i + 10}.json`);
+  const writes = [];
+  globalThis.window = { mobius: { storage: {
+    list: async () => names.map(name => ({ name, path: `logs/${name}`, type: 'file' })),
+    get: async () => ({ walk: 1 }),
+    set: async path => {
+      writes.push(path);
+      if (path.endsWith(names[0])) throw new Error('refused day');
+    },
+  } } };
+  await assert.rejects(purgeHabit('walk'), /refused day/);
+  assert.deepEqual(writes.sort(), [...names.map(name => `logs/${name}`), 'timers.json']);
+});

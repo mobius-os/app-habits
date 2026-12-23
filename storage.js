@@ -26,14 +26,21 @@ function intentId() {
     : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 
+const isDayLog = (raw) => !!raw && typeof raw === 'object' && !Array.isArray(raw);
+
 function publicDayLog(raw) {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  if (!isDayLog(raw)) return {};
   const { [DAY_META]: _meta, ...values } = raw;
   return values;
 }
 
+// Returns `raw` itself when the intent changes nothing. A delete only applies to
+// a day log that still holds the habit: a body replaced since it was listed (an
+// array, another document) is left untouched.
 function applyDayIntent(raw, intent) {
-  const next = raw && typeof raw === 'object' && !Array.isArray(raw) ? { ...raw } : {};
+  if (intent.operation === 'delete'
+      && !(isDayLog(raw) && Object.prototype.hasOwnProperty.call(raw, intent.habitId))) return raw;
+  const next = isDayLog(raw) ? { ...raw } : {};
   const previousMeta = next[DAY_META] && typeof next[DAY_META] === 'object' ? next[DAY_META] : {};
   const applied = Array.isArray(previousMeta.applied) ? previousMeta.applied : [];
   if (intent.operation === 'adjust' && applied.includes(intent.id)) return next;
@@ -59,6 +66,9 @@ function applyDayIntent(raw, intent) {
 let recoveryStorage = null;
 let detachRecovery = null;
 let recoveredIntents = new Set();
+// This frame's latest unsynced write per day path: the intents it carries, its
+// body and the server versions seen up to it.
+let queuedDays = new Map();
 function ensureDayConflictRecovery() {
   const storage = window.mobius?.storage;
   if (storage === recoveryStorage) return;
@@ -66,6 +76,7 @@ function ensureDayConflictRecovery() {
   recoveryStorage = storage;
   detachRecovery = null;
   recoveredIntents = new Set();
+  queuedDays = new Map();
   if (window.mobius?.runtimeFeatures?.authoritativeVersionedReads !== true
       || !storage?.onConflict || !storage?.getWithVersion || !storage?.durableWrite) return;
   detachRecovery = storage.onConflict(async (conflict) => {
@@ -92,12 +103,12 @@ function ensureDayConflictRecovery() {
         return true;
       }
       const merged = remaining.reduce(applyDayIntent, raw);
+      if (merged === raw) {
+        for (const intent of intents) recoveredIntents.add(intent.id);
+        return true;
+      }
       try {
-        const result = await storage.durableWrite(conflict.path, merged, {
-          kind: 'json',
-          ...(current?.version ? { ifMatch: current.version } : { ifNoneMatch: true }),
-          conflictContext: context,
-        });
+        const result = await writeDay(storage, conflict.path, merged, current, remaining, context);
         // A queued recovery is durable but not yet accepted by the server. Do
         // not consume the original conflict or mark its intents recovered;
         // replay will either observe the accepted ids or retry after a second
@@ -211,6 +222,41 @@ export function adjustEntry(dateStr, habitId, deltaRaw, floor = 0) {
   });
 }
 
+// Whether this frame's write is still the queued one. `local`, the day with any
+// queued write applied, must hold its body. A synced write can leave the same
+// body behind: online it then equals the server's, and offline the last known
+// server version is one that was not seen before the write.
+function isStillQueued(day, local, current) {
+  const body = JSON.stringify(local);
+  return body === day.body && (current.offline
+    ? day.versions.has(current.version ?? null)
+    : body !== JSON.stringify(current.value));
+}
+
+// Write a day over the version it was read at, replacing any queued write. It is
+// remembered while in flight too: a new edit can overlap a conflict recovery.
+async function writeDay(storage, path, body, current, intents, conflictContext) {
+  const day = {
+    intents,
+    body: JSON.stringify(body),
+    // Reading online past a queued write does not update the version an offline
+    // read reports, so versions seen earlier still count.
+    versions: new Set(queuedDays.get(path)?.versions).add(current?.version ?? null),
+  };
+  queuedDays.set(path, day);
+  let result;
+  try {
+    result = await storage.durableWrite(path, body, {
+      kind: 'json',
+      ...(current?.version ? { ifMatch: current.version } : { ifNoneMatch: true }),
+      conflictContext,
+    });
+    return result;
+  } finally {
+    if (result?.durability !== 'queued' && queuedDays.get(path) === day) queuedDays.delete(path);
+  }
+}
+
 async function writeDayIntent(dateStr, intent) {
   ensureDayConflictRecovery();
   const storage = window.mobius.storage;
@@ -218,34 +264,59 @@ async function writeDayIntent(dateStr, intent) {
   if (window.mobius?.runtimeFeatures?.authoritativeVersionedReads === true
       && storage.getWithVersion && storage.durableWrite && storage.onConflict) {
     const current = await storage.getWithVersion(path, 'json');
-    const next = applyDayIntent(current?.value || {}, intent);
-    await storage.durableWrite(path, next, {
-      kind: 'json',
-      ...(current?.version ? { ifMatch: current.version } : { ifNoneMatch: true }),
-      conflictContext: intent,
-    });
+    const raw = current?.value ?? {};
+    const absentOnServer = applyDayIntent(raw, intent) === raw;
+    // An online versioned read omits this path's queued write, and the write
+    // below replaces it. So a delete is only done once the queued state lacks
+    // the habit too, and other queued changes are replayed over the server body.
+    const day = queuedDays.get(path);
+    let queued = [];
+    if (absentOnServer || day) {
+      const local = (await storage.get(path)) ?? {};
+      if (absentOnServer && applyDayIntent(local, intent) === local) return publicDayLog(local);
+      if (day && isDayLog(raw) && isStillQueued(day, local, current)) queued = day.intents;
+    }
+    const intents = [...queued, intent];
+    // An offline read already contains the queued changes.
+    const next = (current?.offline ? [intent] : intents).reduce(applyDayIntent, raw);
+    await writeDay(storage, path, next, current, intents, intent);
     return publicDayLog(next);
   }
-  const current = (await storage.get(path)) || {};
+  const current = (await storage.get(path)) ?? {};
   const next = applyDayIntent(current, intent);
+  if (next === current) return publicDayLog(current);
   await storage.set(path, next);
   return publicDayLog(next);
 }
 
+// Delete a habit with its history and timer. History must be available before
+// the habit is removed: once it is gone there is nothing left to retry from.
+// `currentHabits` is read after that wait so newer habit edits are kept.
+export async function deleteHabit(habitId, currentHabits) {
+  if (await loadAllLogs() === null) throw new Error('Habit history is not fully available');
+  await saveHabits(currentHabits().filter((habit) => habit.id !== habitId));
+  await purgeHabit(habitId);
+}
+
 // Scrub a habit's id from every day-log when the habit is deleted, so its
 // history doesn't linger as orphaned entries (the delete confirm promises this).
-// Best-effort and serialized through the same per-path queue.
+// Best-effort and serialized through the same per-path queue. Rejects unless
+// every day was checked, so the caller never reports a partial cleanup as done.
 export async function purgeHabit(habitId) {
   const all = await loadAllLogs();
-  if (all !== null) {
-    await Promise.all(
-      Object.entries(all).map(([dateStr, log]) => {
-        if (!Object.prototype.hasOwnProperty.call(log, habitId)) return null;
-        return setEntry(dateStr, habitId, null);
-      }),
+  if (all === null) throw new Error('Habit history is not fully available');
+  const dates = Object.keys(entriesForHabit(all, habitId));
+  let failure;
+  for (let i = 0; i < dates.length; i += LOG_BATCH_SIZE) {
+    // Keep best-effort cleanup across the entire history even if one
+    // write fails, but never start every day's write at once.
+    const results = await Promise.allSettled(
+      dates.slice(i, i + LOG_BATCH_SIZE).map(date => setEntry(date, habitId, null)),
     );
+    failure ??= results.find(result => result.status === 'rejected');
   }
   await clearTimerState(habitId);
+  if (failure) throw failure.reason;
 }
 
 // --- in-app stopwatch (per timer-enabled habit, "today" only) ---
@@ -332,7 +403,7 @@ export function clearTimerState(habitId) {
 // Read each day through the runtime after enumeration, in bounded batches.
 // Inline listing bodies can predate a write completed during the listing,
 // even when the runtime has already protected/reconciled its current mirror.
-const LOG_READ_BATCH_SIZE = 8;
+const LOG_BATCH_SIZE = 8;
 
 // Enumerate every day-log and read it into { 'YYYY-MM-DD': { habitId: value } }.
 export async function loadAllLogs() {
@@ -345,18 +416,24 @@ export async function loadAllLogs() {
   // analytics/purge input. Keep the previous in-memory view until a complete
   // server or last-known snapshot is available.
   if (!listing || listing.complete !== true) return null;
-  const files = (listing.entries || [])
-    .filter((e) => e.type === 'file' && e.name.endsWith('.json'));
+  const files = (listing.entries || []).filter(({ type, name }) => {
+    if (type !== 'file' || !/^\d{4}-\d{2}-\d{2}\.json$/.test(name)) return false;
+    const day = name.slice(0, -5);
+    const date = new Date(day);
+    return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === day;
+  });
   const out = {};
   let bodiesComplete = true;
-  for (let i = 0; i < files.length; i += LOG_READ_BATCH_SIZE) {
-    await Promise.all(files.slice(i, i + LOG_READ_BATCH_SIZE).map(async (entry) => {
+  for (let i = 0; i < files.length; i += LOG_BATCH_SIZE) {
+    await Promise.all(files.slice(i, i + LOG_BATCH_SIZE).map(async (entry) => {
       const raw = await storage.get(entry.path);
-      if (!raw || typeof raw !== 'object') {
+      // An unread body leaves history unknown. A body that was read but is not
+      // a day log is skipped: it holds no check-ins and must not hide the rest.
+      if (raw == null) {
         bodiesComplete = false;
         return;
       }
-      out[entry.name.replace(/\.json$/, '')] = publicDayLog(raw);
+      if (isDayLog(raw)) out[entry.name.replace(/\.json$/, '')] = publicDayLog(raw);
     }));
   }
   return bodiesComplete ? out : null;
