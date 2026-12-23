@@ -504,24 +504,30 @@ let runtimeTestModule = 0;
 async function actualRuntime(t) {
   const globals = ['window', 'document', 'navigator', 'fetch', 'indexedDB', 'IDBKeyRange', 'crypto'];
   const previous = new Map(globals.map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
-  let runtime;
+  const runtimes = [];
   t.after(() => {
-    runtime?._destroy();
+    for (const runtime of runtimes) runtime._destroy();
     for (const [key, descriptor] of previous) {
       if (descriptor) Object.defineProperty(globalThis, key, descriptor);
       else delete globalThis[key];
     }
   });
   const frontend = resolve(frontendModules, '..');
-  const { freshEnv } = await import(pathToFileURL(resolve(frontend, 'src/lib/__tests__/mobiusRuntimeHarness.mjs')));
+  const { freshEnv, waitFor } = await import(pathToFileURL(resolve(frontend, 'src/lib/__tests__/mobiusRuntimeHarness.mjs')));
   const { makeStorage } = await import(pathToFileURL(resolve(frontend, 'public/mobius-runtime.js')));
   delete globalThis.window;
   const { server } = freshEnv();
   const payload = Buffer.from(JSON.stringify({ scope: 'app', app_id: '1', rev: '1' })).toString('base64url');
-  runtime = makeStorage({ appId: '1', getToken: async () => `header.${payload}.signature` });
-  window.mobius = { storage: runtime, runtimeFeatures: { authoritativeVersionedReads: true }, online: true };
-  const api = await import(`./storage.js?actual-runtime=${++runtimeTestModule}`);
-  return { server, runtime, api };
+  // Tabs share the browser's queue but not app memory; `window.mobius` is the
+  // most recently opened tab's.
+  const openTab = () => {
+    const runtime = makeStorage({ appId: '1', getToken: async () => `header.${payload}.signature` });
+    runtimes.push(runtime);
+    window.mobius = { storage: runtime, runtimeFeatures: { authoritativeVersionedReads: true }, online: true };
+    return import(`./storage.js?actual-runtime=${++runtimeTestModule}`);
+  };
+  const api = await openTab();
+  return { server, runtime: runtimes[0], api, openTab, waitFor };
 }
 
 for (const path of ['habits.json', 'timers.json']) {
@@ -635,6 +641,125 @@ test('a synced day change is not replayed over a later change from another devic
   server.setOnline(true);
   await runtime._drain();
   assert.deepEqual(server.serverValue(path), { walk: 3, read: 1, run: 1 });
+});
+
+test('a day change synced before going offline again is not replayed while another file waits', runtimeOnly, async t => {
+  const { api, server, runtime } = await actualRuntime(t);
+  const path = 'logs/2030-06-02.json';
+  server.setOnline(false);
+  await api.setEntry('2030-06-02', 'walk', 1);
+  server.setOnline(true);
+  await runtime._drain();
+  server.seed(path, { walk: 3 });
+  server.setOnline(false);
+  await api.toggleTimerState('walk', '2030-06-02', 0);
+  await api.setEntry('2030-06-02', 'run', 1);
+  server.setOnline(true);
+  await api.setEntry('2030-06-02', 'read', 5);
+  await runtime._drain();
+  assert.deepEqual(server.serverValue(path), { walk: 3, run: 1, read: 5 });
+});
+
+test('a synced day change is not replayed while another tab has a change queued', runtimeOnly, async t => {
+  const { api, server, runtime, openTab } = await actualRuntime(t);
+  const path = 'logs/2030-06-02.json';
+  const recover = failRequests(t, isWrite);
+  await api.setEntry('2030-06-02', 'walk', 1);
+  recover();
+  await runtime._drain();
+  server.seed(path, { walk: 3 });
+  const tabA = window.mobius;
+  const tabB = await openTab();
+  const recoverAgain = failRequests(t, isWrite);
+  await tabB.setEntry('2030-06-02', 'read', 5);
+  window.mobius = tabA;
+  await api.setEntry('2030-06-02', 'run', 1);
+  recoverAgain();
+  await runtime._drain();
+  const { walk, run } = server.serverValue(path);
+  assert.deepEqual({ walk, run }, { walk: 3, run: 1 });
+});
+
+test('a synced day change is not replayed while a later change is queued', runtimeOnly, async t => {
+  const { api, server, runtime } = await actualRuntime(t);
+  const path = 'logs/2030-06-02.json';
+  const recover = failRequests(t, isWrite);
+  await api.setEntry('2030-06-02', 'walk', 1);
+  recover();
+  await runtime._drain();
+  const recoverAgain = failRequests(t, isWrite);
+  await api.setEntry('2030-06-02', 'run', 1);
+  server.seed(path, { walk: 3 });
+  await api.setEntry('2030-06-02', 'read', 5);
+  recoverAgain();
+  await runtime._drain();
+  assert.deepEqual(server.serverValue(path), { walk: 3, run: 1, read: 5 });
+});
+
+test('queued day changes survive when another device saved the same day first', runtimeOnly, async t => {
+  const { api, server, runtime } = await actualRuntime(t);
+  const path = 'logs/2030-06-02.json';
+  server.seed(path, { walk: 1 });
+  await api.loadAllLogs();
+  const recover = failRequests(t, isWrite);
+  await api.setEntry('2030-06-02', 'walk', 2);
+  server.seed(path, { walk: 2 });
+  await api.setEntry('2030-06-02', 'run', 1);
+  server.setOnline(false);
+  await api.setEntry('2030-06-02', 'sleep', 1);
+  server.setOnline(true);
+  await api.setEntry('2030-06-02', 'read', 5);
+  recover();
+  await runtime._drain();
+  assert.deepEqual(server.serverValue(path), { walk: 2, run: 1, sleep: 1, read: 5 });
+});
+
+test('changes queued offline for a new day survive further changes once online', runtimeOnly, async t => {
+  const { api, server, runtime } = await actualRuntime(t);
+  server.setOnline(false);
+  await api.setEntry('2030-06-02', 'walk', 1);
+  await api.setEntry('2030-06-02', 'run', 1);
+  const recover = failRequests(t, isWrite);
+  server.setOnline(true);
+  await api.setEntry('2030-06-02', 'read', 5);
+  await api.setEntry('2030-06-02', 'run', null);
+  recover();
+  await runtime._drain();
+  assert.deepEqual(server.serverValue('logs/2030-06-02.json'), { walk: 1, read: 5 });
+});
+
+test('a change whose conflict recovery is still being saved survives a later change', runtimeOnly, async t => {
+  const { api, server, runtime, waitFor } = await actualRuntime(t);
+  const path = 'logs/2030-06-02.json';
+  server.seed(path, { sleep: 1 });
+  await api.loadAllLogs();
+  server.setOnline(false);
+  await api.adjustEntry('2030-06-02', 'walk', 1000);
+  server.seed(path, { sleep: 2 });
+  let refused = false;
+  const recover = failRequests(t, (_url, method) => {
+    if (method !== 'PUT') return false;
+    const recovering = refused;
+    refused = true;
+    return recovering;
+  });
+  let settleRecovery;
+  const { durableWrite } = runtime;
+  runtime.durableWrite = async (...args) => {
+    runtime.durableWrite = durableWrite;
+    const result = await durableWrite(...args);
+    await new Promise((resolve) => { settleRecovery = resolve; });
+    return result;
+  };
+  server.setOnline(true);
+  await runtime._drain();
+  await waitFor(() => settleRecovery);
+  await api.setEntry('2030-06-02', 'run', 1);
+  settleRecovery();
+  recover();
+  await runtime._drain();
+  const { _mobius, ...values } = server.serverValue(path);
+  assert.deepEqual(values, { sleep: 2, walk: 1000, run: 1 });
 });
 
 test('clearing a queued check-in leaves a replaced non-day file untouched', runtimeOnly, async t => {
