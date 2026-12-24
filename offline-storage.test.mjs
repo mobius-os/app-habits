@@ -6,6 +6,13 @@ import test from 'node:test';
 
 import { adjustEntry, getDayLog, loadAllLogs, loadHabits, purgeHabit, saveHabits, setEntry } from './storage.js';
 
+// CI supplies the platform frontend checkout alongside its shared dependencies.
+// Loaded before any test sets a stub `window`, so its fake IndexedDB installs
+// IDBKeyRange globally, as a browser does.
+const frontendModules = process.env.MOBIUS_FRONTEND_NODE_MODULES;
+const runtimeHarness = frontendModules
+  && await import(pathToFileURL(resolve(frontendModules, '../src/lib/__tests__/mobiusRuntimeHarness.mjs')));
+
 test('offline manifest is backed by the Mobius storage runtime', async () => {
   const manifest = JSON.parse(readFileSync(new URL('./mobius.json', import.meta.url), 'utf8'));
   assert.equal(manifest.offline_capable, true);
@@ -497,9 +504,7 @@ test('deleting a habit purges it from a day written while history was reloading'
   assert.deepEqual(purged, [f.path], 'the purge saw the day that now holds the habit');
 });
 
-// CI supplies the platform frontend checkout alongside its shared dependencies.
 // These tests run the real outbox/mirror, not an app-level approximation of it.
-const frontendModules = process.env.MOBIUS_FRONTEND_NODE_MODULES;
 let runtimeTestModule = 0;
 async function actualRuntime(t) {
   const globals = ['window', 'document', 'navigator', 'fetch', 'indexedDB', 'IDBKeyRange', 'crypto'];
@@ -513,7 +518,7 @@ async function actualRuntime(t) {
     }
   });
   const frontend = resolve(frontendModules, '..');
-  const { freshEnv, waitFor } = await import(pathToFileURL(resolve(frontend, 'src/lib/__tests__/mobiusRuntimeHarness.mjs')));
+  const { freshEnv, waitFor } = runtimeHarness;
   const { makeStorage } = await import(pathToFileURL(resolve(frontend, 'public/mobius-runtime.js')));
   delete globalThis.window;
   const { server } = freshEnv();
