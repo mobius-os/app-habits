@@ -43,5 +43,27 @@
     "default": "* * * * *",
     "job": "remind.sh"
   },
-  "embeds_agent": false
+  "embeds_agent": false,
+  "store": {
+    "category": "everyday",
+    "tagline": "Build lasting routines with streaks and reminders.",
+    "description": "Track daily habits with streaks, a strength score, a calendar heatmap, and per-habit reminders.",
+    "keywords": [
+      "habits",
+      "streaks",
+      "reminders",
+      "calendar",
+      "daily routine",
+      "health",
+      "productivity",
+      "schedule"
+    ],
+    "screenshots": [
+      {
+        "src": "static/store/habits-screen.webp",
+        "alt": "Standalone Habits app screen",
+        "label": "See today’s progress, streaks, and strength in one encouraging view."
+      }
+    ]
+  }
 }
