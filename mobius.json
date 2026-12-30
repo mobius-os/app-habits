@@ -1,7 +1,7 @@
 {
   "id": "habits",
   "name": "Habits",
-  "version": "1.0.14",
+  "version": "1.0.15",
   "description": "Track daily habits with streaks, a strength score, a calendar heatmap, and per-habit reminders.",
   "author": "mobius-os",
   "license": "MIT",
@@ -45,6 +45,7 @@
   },
   "embeds_agent": false,
   "store": {
+    "retired": "The App Store no longer offers Habits. Your habits, history and reminders keep working as before.",
     "category": "everyday",
     "tagline": "Build lasting routines with streaks and reminders.",
     "description": "Track daily habits with streaks, a strength score, a calendar heatmap, and per-habit reminders.",
